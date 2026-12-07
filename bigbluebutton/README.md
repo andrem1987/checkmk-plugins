@@ -25,13 +25,13 @@ Voraussetzung: **Checkmk 2.3 oder neuer** (APIs `cmk.agent_based.v2`, `cmk.rules
 
 ### 1. Erweiterung auf dem Checkmk-Server
 
-**Kommerzielle Editionen:** *Setup > Maintenance > Extension packages > Upload package* → `bigbluebutton-1.1.0.mkp` hochladen und aktivieren.
+**Kommerzielle Editionen:** *Setup > Maintenance > Extension packages > Upload package* → `bigbluebutton-1.1.1.mkp` hochladen und aktivieren.
 
 **Raw Edition** (als Site-User):
 
 ```bash
-mkp add bigbluebutton-1.1.0.mkp
-mkp enable bigbluebutton 1.1.0
+mkp add bigbluebutton-1.1.1.mkp
+mkp enable bigbluebutton 1.1.1
 omd restart apache
 ```
 
@@ -49,7 +49,7 @@ omd restart apache
 ### 2a. Agent-Plugin verteilen per Agent Bakery (kommerzielle Editionen)
 
 1. *Setup > Agents > Windows, Linux, Solaris, AIX > Agent rules* → Regel **„BigBlueButton & coturn (Linux)“** anlegen.
-2. **Deploy the BigBlueButton plugin** wählen und bei Bedarf Optionen setzen. Alles, was du nicht setzt, nutzt die Standardwerte bzw. die automatische Erkennung.
+2. **Deployment: Deploy the BigBlueButton plugin** angehakt lassen und bei Bedarf weitere Optionen setzen. Alles, was du nicht setzt, nutzt die Standardwerte bzw. die automatische Erkennung.
 3. Die Regel auf die BBB-Hosts (und ggf. den TURN-Server) einschränken, z. B. über Ordner, Host-Tag oder Label.
 4. *Bake agents* und die Agenten verteilen, z. B. per Automatic Updates.
 
@@ -110,5 +110,5 @@ cmk_addons_plugins/bbb/rulesets/bbb.py         Regelsätze (Schwellwerte)
 cmk_addons_plugins/bbb/rulesets/ruleset_bbb_stats_bakery.py   Agent-Regel für die Bakery
 lib/check_mk/base/cee/plugins/bakery/bbb_stats.py           Bakery-Plugin (kommerzielle Editionen)
 cmk_addons_plugins/bbb/graphing/bbb.py         Metriken, Graphen, Perf-O-Meter
-bigbluebutton-1.1.0.mkp                        fertiges Erweiterungspaket (Checkmk >= 2.3)
+bigbluebutton-1.1.1.mkp                        fertiges Erweiterungspaket (Checkmk >= 2.3)
 ```

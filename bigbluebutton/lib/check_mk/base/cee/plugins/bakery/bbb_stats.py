@@ -35,13 +35,10 @@ _CFG_KEYS = {
 
 
 def _settings(conf: Any):
-    """Rule value is ("deploy", {...}) or ("do_not_deploy", None)."""
-    if isinstance(conf, tuple):
-        mode, settings = conf
-        return settings if mode == "deploy" else None
-    if isinstance(conf, dict):  # tolerate a plain dictionary
-        return conf
-    return None
+    """Rule value is a dictionary {"deploy": bool, <options>...}."""
+    if not isinstance(conf, dict) or not conf.get("deploy", True):
+        return None
+    return conf
 
 
 def _value(value: Any) -> str:

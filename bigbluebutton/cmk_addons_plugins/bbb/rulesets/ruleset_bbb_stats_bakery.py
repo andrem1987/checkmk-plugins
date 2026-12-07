@@ -11,12 +11,9 @@ The bakery plugin is lib/check_mk/base/cee/plugins/bakery/bbb_stats.py.
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     BooleanChoice,
-    CascadingSingleChoice,
-    CascadingSingleChoiceElement,
     DefaultValue,
     DictElement,
     Dictionary,
-    FixedValue,
     Integer,
     SingleChoice,
     SingleChoiceElement,
@@ -44,9 +41,8 @@ def _bool(title, default=True, label=None):
     return BooleanChoice(title=title, label=label, prefill=DefaultValue(default))
 
 
-def _deploy_settings():
-    return Dictionary(
-        elements={
+def _settings_elements():
+    return {
             "interval": DictElement(parameter_form=TimeSpan(
                 title=Title("Run asynchronously"),
                 help_text=Help("Run the plugin only every N seconds and cache the result. "
@@ -126,30 +122,30 @@ def _deploy_settings():
                 title=Title("Hostname for the TLS certificate check (SNI)"),
                 help_text=Help("Default: realm from the coturn configuration"),
             )),
-        },
-    )
+    }
 
 
 def _parameter_form():
-    return CascadingSingleChoice(
+    # Agent rules (AgentConfig) must have a Dictionary as top level form:
+    # Checkmk adds its own match-type key to the rule value.
+    elements = {
+        "deploy": DictElement(
+            required=True,
+            parameter_form=BooleanChoice(
+                title=Title("Deployment"),
+                label=Label("Deploy the BigBlueButton plugin"),
+                prefill=DefaultValue(True),
+            ),
+        ),
+    }
+    elements.update(_settings_elements())
+    return Dictionary(
         title=Title("BigBlueButton & coturn (Linux)"),
         help_text=Help("Deploys the agent plugin bbb_stats. It queries the BigBlueButton API "
                        "(credentials from 'bbb-conf --secret') and optionally checks the coturn "
                        "TURN/STUN server. Settings that are not set use the defaults of the "
                        "plugin."),
-        elements=[
-            CascadingSingleChoiceElement(
-                name="deploy",
-                title=Title("Deploy the BigBlueButton plugin"),
-                parameter_form=_deploy_settings(),
-            ),
-            CascadingSingleChoiceElement(
-                name="do_not_deploy",
-                title=Title("Do not deploy the BigBlueButton plugin"),
-                parameter_form=FixedValue(value=None),
-            ),
-        ],
-        prefill=DefaultValue("deploy"),
+        elements=elements,
     )
 
 
