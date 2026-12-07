@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Checkmk agent plugin: BigBlueButton statistics (+ optional coturn)
+
+Based on the idea of check_bbb_stats (csehvendel/icinga2_bbb_stats),
+rewritten in Python (stdlib only) for BigBlueButton 4.0.x.
+
+What it does
+  * reads API URL and shared secret from the local command
+    "bbb-conf --secret" (fallback: /etc/bigbluebutton/bbb-web.properties)
+  * calls getMeetings (and getRecordingProcessingInfo, BBB >= 4.0.5)
+    with a SHA-256 checksum (falls back to sha512/sha384/sha1 if the
+    server rejects the checksum)
+  * optional: checks the local coturn TURN/STUN server
+    (systemd state, STUN binding request, TURN allocation with the
+    REST-API secret from /etc/turnserver.conf, TLS port)
+
+Output sections (one JSON line each):
+  <<<bbb_stats:sep(0)>>>
+  <<<bbb_coturn:sep(0)>>>
+
+Install: copy to /usr/lib/check_mk_agent/plugins/bbb_stats, chmod 0755
+Config (optional): /etc/check_mk/bbb_stats.cfg  (see README / bbb_stats.cfg)
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import random
+import re
+import socket
+import ssl
+import string
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+PLUGIN_VERSION = "1.0.0"
+
+DEFAULT_CONFIG = {
+    # --- BigBlueButton -------------------------------------------------
+    "BBB_ENABLED": "auto",          # auto | yes | no
+    "BBB_CONF": "bbb-conf",         # path of bbb-conf
+    "API_URL": "",                  # override, e.g. http://127.0.0.1:8090/bigbluebutton/api/
+    "CHECKSUM_ALGORITHMS": "sha256 sha512 sha384 sha1",
+    "VERIFY_TLS": "yes",
+    "TIMEOUT": "10",
+    "RECORDING_INFO": "yes",        # call getRecordingProcessingInfo (BBB >= 4.0.5)
+    # --- coturn --------------------------------------------------------
+    "COTURN_ENABLED": "auto",       # auto (if /etc/turnserver.conf exists) | yes | no
+    "COTURN_CONF": "/etc/turnserver.conf",
+    "COTURN_SERVICE": "coturn",
+    "TURN_HOST": "",                # default: listening-ip from turnserver.conf, else 127.0.0.1
+    "TURN_PORT": "",                # default: listening-port from turnserver.conf, else 3478
+    "TURN_AUTH_TEST": "yes",        # TURN allocate with static-auth-secret
+    "TURN_TCP_TEST": "yes",
+    "TURN_TLS_TEST": "auto",        # auto: only if cert + tls-listening-port are configured
+    "TURN_TLS_HOST": "",            # hostname for SNI/certificate check (default: realm)
+}
+
+
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    confdir = os.environ.get("MK_CONFDIR", "/etc/check_mk")
+    path = os.path.join(confdir, "bbb_stats.cfg")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                cfg[key.strip().upper()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def is_yes(value):
+    return str(value).strip().lower() in ("1", "yes", "true", "on")
+
+
+def run(cmd, timeout=15):
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout, check=False,
+        )
+        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+    except FileNotFoundError:
+        return 127, "command not found: %s" % cmd[0]
+    except subprocess.TimeoutExpired:
+        return 124, "timeout running %s" % " ".join(cmd)
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def which(name):
+    if os.path.sep in name:
+        return name if os.access(name, os.X_OK) else None
+    for directory in os.environ.get("PATH", "").split(os.pathsep) + [
+            "/usr/bin", "/usr/local/bin", "/usr/sbin", "/bin"]:
+        candidate = os.path.join(directory, name)
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+# ----------------------------------------------------------------------
+# BigBlueButton
+# ----------------------------------------------------------------------
+
+def get_bbb_credentials(cfg):
+    """Return (server_url, secret, source). Primary source: bbb-conf --secret."""
+    bbb_conf = which(cfg["BBB_CONF"])
+    if bbb_conf:
+        rc, out = run([bbb_conf, "--secret"])
+        out = ANSI_RE.sub("", out)
+        url = re.search(r"^\s*URL:\s*(\S+)", out, re.MULTILINE)
+        secret = re.search(r"^\s*Secret:\s*(\S+)", out, re.MULTILINE)
+        if url and secret:
+            return url.group(1), secret.group(1), "bbb-conf --secret"
+        error = "bbb-conf --secret returned no URL/Secret (rc=%s)" % rc
+    else:
+        error = "bbb-conf not found"
+
+    # Fallback: properties file (same source bbb-conf reads from)
+    props = {}
+    for path in ("/usr/share/bbb-web/WEB-INF/classes/bigbluebutton.properties",
+                 "/etc/bigbluebutton/bbb-web.properties"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    if "=" in line and not line.lstrip().startswith("#"):
+                        key, value = line.split("=", 1)
+                        props[key.strip()] = value.strip()
+        except OSError:
+            continue
+    if props.get("securitySalt") and props.get("bigbluebutton.web.serverURL"):
+        url = props["bigbluebutton.web.serverURL"].rstrip("/") + "/bigbluebutton/"
+        return url, props["securitySalt"], "bbb-web.properties (%s)" % error
+    raise RuntimeError(error)
+
+
+def api_base(cfg, server_url):
+    if cfg["API_URL"]:
+        base = cfg["API_URL"]
+    else:
+        base = server_url
+        if not base.rstrip("/").endswith("/api"):
+            base = base.rstrip("/") + "/api"
+    return base.rstrip("/") + "/"
+
+
+def checksum(algorithm, call, query, secret):
+    return hashlib.new(algorithm, (call + query + secret).encode("utf-8")).hexdigest()
+
+
+def http_get(url, cfg):
+    ctx = None
+    if url.startswith("https"):
+        ctx = ssl.create_default_context()
+        if not is_yes(cfg["VERIFY_TLS"]):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "checkmk-bbb_stats/%s" % PLUGIN_VERSION,
+        "Cache-Control": "no-cache",
+    })
+    with urllib.request.urlopen(req, timeout=float(cfg["TIMEOUT"]), context=ctx) as resp:
+        return resp.status, resp.read()
+
+
+class ApiState:
+    """Remembers which checksum algorithm the server accepted."""
+    algorithm = None
+
+
+def api_call(cfg, base, secret, call, params=None):
+    """Call a BBB API method. Returns (root_element, algorithm, seconds)."""
+    params = dict(params or {})
+    # random parameter as in the original plugin: defeats proxy caches
+    params["random"] = "".join(random.choice(string.ascii_letters + string.digits)
+                               for _ in range(12))
+    query = urllib.parse.urlencode(params)
+
+    algorithms = cfg["CHECKSUM_ALGORITHMS"].split()
+    if ApiState.algorithm:
+        algorithms = [ApiState.algorithm]
+
+    last_error = None
+    for algorithm in algorithms:
+        url = "%s%s?%s&checksum=%s" % (base, call, query,
+                                       checksum(algorithm, call, query, secret))
+        started = time.time()
+        _status, body = http_get(url, cfg)
+        elapsed = time.time() - started
+        root = ET.fromstring(body)
+        returncode = (root.findtext("returncode") or "").upper()
+        message_key = root.findtext("messageKey") or ""
+        if returncode == "SUCCESS":
+            ApiState.algorithm = algorithm
+            return root, algorithm, elapsed
+        last_error = "%s: %s %s" % (call, message_key, root.findtext("message") or "")
+        if message_key != "checksumError":
+            break
+    raise RuntimeError(last_error.strip())
+
+
+def to_int(text):
+    try:
+        return int(text or 0)
+    except ValueError:
+        return 0
+
+
+def collect_meetings(root):
+    meetings = []
+    for meeting in root.iter("meeting"):
+        attendees = meeting.find("attendees")
+        listen_only = 0
+        if attendees is not None:
+            listen_only = sum(
+                1 for a in attendees.iter("attendee")
+                if (a.findtext("isListeningOnly") or "").lower() == "true")
+        meetings.append({
+            "participants": to_int(meeting.findtext("participantCount")),
+            "moderators": to_int(meeting.findtext("moderatorCount")),
+            "voice": to_int(meeting.findtext("voiceParticipantCount")),
+            "listeners": max(to_int(meeting.findtext("listenerCount")), listen_only),
+            "videos": to_int(meeting.findtext("videoCount")),
+            "running": (meeting.findtext("running") or "").lower() == "true",
+            "recording": (meeting.findtext("recording") or "").lower() == "true",
+            "breakout": (meeting.findtext("isBreakout") or "").lower() == "true",
+        })
+    return meetings
+
+
+def bbb_version():
+    rc, out = run(["dpkg-query", "-W", "-f=${Version}", "bigbluebutton"], timeout=5)
+    return out.strip() if rc == 0 else ""
+
+
+def section_bbb(cfg):
+    data = {"plugin_version": PLUGIN_VERSION, "time": int(time.time())}
+    try:
+        server_url, secret, source = get_bbb_credentials(cfg)
+        base = api_base(cfg, server_url)
+        data.update({"server_url": server_url, "api_url": base,
+                     "credential_source": source, "bbb_version": bbb_version()})
+
+        root, algorithm, elapsed = api_call(cfg, base, secret, "getMeetings")
+        data["checksum_algorithm"] = algorithm
+        data["api_response_time"] = round(elapsed, 4)
+        data["meetings"] = collect_meetings(root)
+        data["api_ok"] = True
+    except Exception as exc:  # pylint: disable=broad-except
+        data["api_ok"] = False
+        data["error"] = "%s: %s" % (type(exc).__name__, exc)
+        return data
+
+    if is_yes(cfg["RECORDING_INFO"]):
+        try:
+            root, _alg, _t = api_call(cfg, base, secret, "getRecordingProcessingInfo")
+            rec = {
+                "supported": True,
+                "processing": (root.findtext("processing") or "").lower() == "true",
+                "queued": to_int(root.findtext("queuedCount")),
+                "running": to_int(root.findtext("runningCount")),
+                "failed": to_int(root.findtext("failedCount")),
+            }
+            for key, tag in (("oldest_queued", "oldestQueuedTime"),
+                             ("oldest_running", "oldestRunningTime")):
+                value = root.findtext(tag)
+                if value:
+                    rec[key] = int(value) / 1000.0
+            data["recordings"] = rec
+        except Exception as exc:  # pylint: disable=broad-except
+            msg = str(exc)
+            # older BBB versions do not know the call
+            unsupported = isinstance(exc, urllib.error.HTTPError) and exc.code == 404 \
+                or "unsupportedRequest" in msg or "noSuchMethod" in msg
+            data["recordings"] = {"supported": not unsupported,
+                                  "error": "%s: %s" % (type(exc).__name__, msg)}
+    return data
+
+
+# ----------------------------------------------------------------------
+# coturn: STUN / TURN (RFC 5389 / RFC 5766), stdlib only
+# ----------------------------------------------------------------------
+
+MAGIC_COOKIE = 0x2112A442
+ATTR_USERNAME = 0x0006
+ATTR_MESSAGE_INTEGRITY = 0x0008
+ATTR_ERROR_CODE = 0x0009
+ATTR_LIFETIME = 0x000D
+ATTR_REALM = 0x0014
+ATTR_NONCE = 0x0015
+ATTR_XOR_RELAYED_ADDRESS = 0x0016
+ATTR_REQUESTED_TRANSPORT = 0x0019
+ATTR_XOR_MAPPED_ADDRESS = 0x0020
+ATTR_SOFTWARE = 0x8022
+
+BINDING_REQUEST = 0x0001
+ALLOCATE_REQUEST = 0x0003
+REFRESH_REQUEST = 0x0004
+
+
+def _attr(attr_type, value):
+    pad = (4 - len(value) % 4) % 4
+    return struct.pack("!HH", attr_type, len(value)) + value + b"\x00" * pad
+
+
+def _stun_message(msg_type, txid, attrs, integrity_key=None):
+    body = b"".join(attrs)
+    if integrity_key is not None:
+        # length must already include the MESSAGE-INTEGRITY attribute (24 bytes)
+        header = struct.pack("!HHI", msg_type, len(body) + 24, MAGIC_COOKIE) + txid
+        mac = hmac.new(integrity_key, header + body, hashlib.sha1).digest()
+        body += _attr(ATTR_MESSAGE_INTEGRITY, mac)
+    return struct.pack("!HHI", msg_type, len(body), MAGIC_COOKIE) + txid + body
+
+
+def _parse_stun(data, txid):
+    if len(data) < 20:
+        raise ValueError("short STUN response")
+    msg_type, length, cookie = struct.unpack("!HHI", data[:8])
+    if cookie != MAGIC_COOKIE or data[8:20] != txid:
+        raise ValueError("unexpected STUN response")
+    attrs = {}
+    pos = 20
+    while pos + 4 <= 20 + length and pos + 4 <= len(data):
+        a_type, a_len = struct.unpack("!HH", data[pos:pos + 4])
+        attrs.setdefault(a_type, data[pos + 4:pos + 4 + a_len])
+        pos += 4 + a_len + ((4 - a_len % 4) % 4)
+    return msg_type, attrs
+
+
+def _xor_address(value):
+    family = value[1]
+    port = struct.unpack("!H", value[2:4])[0] ^ (MAGIC_COOKIE >> 16)
+    if family == 0x01:
+        addr = struct.unpack("!I", value[4:8])[0] ^ MAGIC_COOKIE
+        return "%s:%d" % (socket.inet_ntoa(struct.pack("!I", addr)), port)
+    return "IPv6:%d" % port
+
+
+def _error_code(attrs):
+    value = attrs.get(ATTR_ERROR_CODE)
+    if not value or len(value) < 4:
+        return None, ""
+    return value[2] * 100 + value[3], value[4:].decode("utf-8", "replace")
+
+
+class StunClient:
+    def __init__(self, host, port, transport, timeout):
+        self.transport = transport
+        family, _t, _p, _c, addr = socket.getaddrinfo(
+            host, port, 0, socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM)[0]
+        if transport == "udp":
+            self.sock = socket.socket(family, socket.SOCK_DGRAM)
+            self.sock.settimeout(timeout)
+            self.sock.connect(addr)
+        else:
+            self.sock = socket.create_connection(addr[:2], timeout=timeout)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def request(self, msg_type, attrs, integrity_key=None, retries=3):
+        txid = os.urandom(12)
+        msg = _stun_message(msg_type, txid, attrs, integrity_key)
+        if self.transport == "udp":
+            for attempt in range(retries):
+                self.sock.send(msg)
+                try:
+                    return _parse_stun(self.sock.recv(4096), txid)
+                except socket.timeout:
+                    if attempt == retries - 1:
+                        raise
+        self.sock.sendall(msg)
+        header = self._recv_exact(20)
+        length = struct.unpack("!H", header[2:4])[0]
+        return _parse_stun(header + self._recv_exact(length), txid)
+
+    def _recv_exact(self, size):
+        buf = b""
+        while len(buf) < size:
+            chunk = self.sock.recv(size - len(buf))
+            if not chunk:
+                raise ConnectionError("connection closed by TURN server")
+            buf += chunk
+        return buf
+
+
+def stun_binding(host, port, transport, timeout):
+    started = time.time()
+    client = StunClient(host, port, transport, timeout)
+    try:
+        msg_type, attrs = client.request(BINDING_REQUEST, [])
+    finally:
+        client.close()
+    elapsed = time.time() - started
+    if msg_type != 0x0101:
+        code, reason = _error_code(attrs)
+        raise RuntimeError("binding error %s %s" % (code, reason))
+    result = {"ok": True, "rtt": round(elapsed, 4)}
+    if ATTR_XOR_MAPPED_ADDRESS in attrs:
+        result["mapped_address"] = _xor_address(attrs[ATTR_XOR_MAPPED_ADDRESS])
+    if ATTR_SOFTWARE in attrs:
+        result["software"] = attrs[ATTR_SOFTWARE].decode("utf-8", "replace").strip("\x00")
+    return result
+
+
+def turn_allocate(host, port, secret, timeout):
+    """TURN allocation with TURN-REST-API credentials (use-auth-secret),
+    exactly as BigBlueButton hands them to the clients; released right after."""
+    username = "%d:checkmk" % (int(time.time()) + 300)
+    password = base64.b64encode(
+        hmac.new(secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
+    transport_attr = _attr(ATTR_REQUESTED_TRANSPORT, struct.pack("!B3x", 17))
+
+    started = time.time()
+    client = StunClient(host, port, "udp", timeout)
+    try:
+        msg_type, attrs = client.request(ALLOCATE_REQUEST, [transport_attr])
+        code, reason = _error_code(attrs)
+        if msg_type != 0x0113 or code != 401:
+            raise RuntimeError("unexpected answer to unauthenticated allocate (%s %s)"
+                               % (code, reason))
+        realm = attrs.get(ATTR_REALM, b"")
+        nonce = attrs.get(ATTR_NONCE, b"")
+        key = hashlib.md5(username.encode() + b":" + realm + b":" + password.encode()).digest()
+        auth = [_attr(ATTR_USERNAME, username.encode()),
+                _attr(ATTR_REALM, realm), _attr(ATTR_NONCE, nonce)]
+
+        msg_type, attrs = client.request(ALLOCATE_REQUEST, [transport_attr] + auth, key)
+        elapsed = time.time() - started
+        if msg_type != 0x0103:
+            code, reason = _error_code(attrs)
+            raise RuntimeError("allocate failed: %s %s" % (code, reason))
+        result = {"ok": True, "time": round(elapsed, 4)}
+        if ATTR_XOR_RELAYED_ADDRESS in attrs:
+            result["relayed_address"] = _xor_address(attrs[ATTR_XOR_RELAYED_ADDRESS])
+        # release the allocation again (Refresh with lifetime 0)
+        try:
+            client.request(REFRESH_REQUEST,
+                           [_attr(ATTR_LIFETIME, struct.pack("!I", 0))] + auth, key, retries=1)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        return result
+    finally:
+        client.close()
+
+
+def tls_check(host, port, sni, timeout):
+    ctx = ssl.create_default_context()
+    started = time.time()
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+            cert = tls.getpeercert()
+            version = tls.version()
+    result = {"ok": True, "time": round(time.time() - started, 4), "tls_version": version}
+    if cert and cert.get("notAfter"):
+        result["cert_expires"] = ssl.cert_time_to_seconds(cert["notAfter"])
+    return result
+
+
+def read_turnserver_conf(path):
+    conf = {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _sep, value = line.partition("=")
+            conf.setdefault(key.strip(), value.strip().strip('"'))
+    return conf
+
+
+def section_coturn(cfg):
+    data = {"service": cfg["COTURN_SERVICE"]}
+    for key, verb in (("systemd_state", "is-active"), ("systemd_enabled", "is-enabled")):
+        _rc, out = run(["systemctl", verb, cfg["COTURN_SERVICE"]], timeout=5)
+        word = out.strip().splitlines()[-1].strip() if out.strip() else ""
+        if re.fullmatch(r"[a-z-]+", word):
+            data[key] = word
+        else:
+            data[key] = "unknown"
+            data[key + "_error"] = word or "no output from systemctl"
+
+    try:
+        conf = read_turnserver_conf(cfg["COTURN_CONF"])
+        data["config_found"] = True
+    except OSError as exc:
+        conf = {}
+        data["config_found"] = False
+        data["config_error"] = str(exc)
+
+    host = cfg["TURN_HOST"] or conf.get("listening-ip") or "127.0.0.1"
+    port = int(cfg["TURN_PORT"] or conf.get("listening-port") or 3478)
+    timeout = float(cfg["TIMEOUT"])
+    data.update({"host": host, "port": port, "realm": conf.get("realm", "")})
+
+    tests = {}
+    if "no-udp" not in conf:
+        try:
+            tests["stun_udp"] = stun_binding(host, port, "udp", min(timeout, 3))
+        except Exception as exc:  # pylint: disable=broad-except
+            tests["stun_udp"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if is_yes(cfg["TURN_TCP_TEST"]) and "no-tcp" not in conf:
+        try:
+            tests["stun_tcp"] = stun_binding(host, port, "tcp", min(timeout, 3))
+        except Exception as exc:  # pylint: disable=broad-except
+            tests["stun_tcp"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+
+    secret = conf.get("static-auth-secret")
+    if is_yes(cfg["TURN_AUTH_TEST"]) and "no-udp" not in conf:
+        if secret:
+            try:
+                tests["turn_allocate"] = turn_allocate(host, port, secret, min(timeout, 3))
+            except Exception as exc:  # pylint: disable=broad-except
+                tests["turn_allocate"] = {"ok": False,
+                                          "error": "%s: %s" % (type(exc).__name__, exc)}
+        else:
+            tests["turn_allocate"] = {"ok": None,
+                                      "error": "no static-auth-secret in %s" % cfg["COTURN_CONF"]}
+
+    tls_mode = cfg["TURN_TLS_TEST"].lower()
+    tls_port = conf.get("tls-listening-port")
+    if is_yes(tls_mode) or (tls_mode == "auto" and conf.get("cert") and tls_port
+                            and "no-tls" not in conf):
+        tls_port = int(tls_port or 5349)
+        sni = cfg["TURN_TLS_HOST"] or conf.get("realm") or host
+        try:
+            tests["tls"] = tls_check(host, tls_port, sni, timeout)
+        except Exception as exc:  # pylint: disable=broad-except
+            tests["tls"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        tests["tls"]["port"] = tls_port
+        tests["tls"]["sni"] = sni
+
+    data["tests"] = tests
+    return data
+
+
+# ----------------------------------------------------------------------
+
+def main():
+    cfg = load_config()
+
+    bbb_mode = cfg["BBB_ENABLED"].lower()
+    if is_yes(bbb_mode) or (bbb_mode == "auto" and (
+            which(cfg["BBB_CONF"]) or os.path.exists("/etc/bigbluebutton/bbb-web.properties"))):
+        print("<<<bbb_stats:sep(0)>>>")
+        print(json.dumps(section_bbb(cfg), sort_keys=True))
+
+    coturn_mode = cfg["COTURN_ENABLED"].lower()
+    if is_yes(coturn_mode) or (coturn_mode == "auto" and os.path.exists(cfg["COTURN_CONF"])):
+        print("<<<bbb_coturn:sep(0)>>>")
+        print(json.dumps(section_coturn(cfg), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
