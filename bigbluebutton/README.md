@@ -25,13 +25,13 @@ Voraussetzung: **Checkmk 2.3 oder neuer** (APIs `cmk.agent_based.v2`, `cmk.rules
 
 ### 1. Erweiterung auf dem Checkmk-Server
 
-**Kommerzielle Editionen:** *Setup > Maintenance > Extension packages > Upload package* → `bigbluebutton-1.0.0.mkp` hochladen und aktivieren.
+**Kommerzielle Editionen:** *Setup > Maintenance > Extension packages > Upload package* → `bigbluebutton-1.1.0.mkp` hochladen und aktivieren.
 
 **Raw Edition** (als Site-User):
 
 ```bash
-mkp add bigbluebutton-1.0.0.mkp
-mkp enable bigbluebutton 1.0.0
+mkp add bigbluebutton-1.1.0.mkp
+mkp enable bigbluebutton 1.1.0
 omd restart apache
 ```
 
@@ -39,10 +39,23 @@ Ohne MKP kannst du die Dateien auch manuell kopieren:
 
 ```bash
 cp -r cmk_addons_plugins/bbb ~/local/lib/python3/cmk_addons/plugins/
+# nur kommerzielle Editionen (Agent Bakery):
+mkdir -p ~/local/lib/check_mk/base/cee/plugins/bakery
+cp lib/check_mk/base/cee/plugins/bakery/bbb_stats.py ~/local/lib/check_mk/base/cee/plugins/bakery/
+cp agents/plugins/bbb_stats ~/local/share/check_mk/agents/plugins/
 omd restart apache
 ```
 
-### 2. Agent-Plugin auf dem BBB-Server (und ggf. dem TURN-Server)
+### 2a. Agent-Plugin verteilen per Agent Bakery (kommerzielle Editionen)
+
+1. *Setup > Agents > Windows, Linux, Solaris, AIX > Agent rules* → Regel **„BigBlueButton & coturn (Linux)“** anlegen.
+2. **Deploy the BigBlueButton plugin** wählen und bei Bedarf Optionen setzen. Alles, was du nicht setzt, nutzt die Standardwerte bzw. die automatische Erkennung.
+3. Die Regel auf die BBB-Hosts (und ggf. den TURN-Server) einschränken, z. B. über Ordner, Host-Tag oder Label.
+4. *Bake agents* und die Agenten verteilen, z. B. per Automatic Updates.
+
+Die Bakery legt das Plugin unter `/usr/lib/check_mk_agent/plugins/` ab und schreibt die Einstellungen nach `/etc/check_mk/bbb_stats.cfg`. Ist in der Regel **Run asynchronously** gesetzt, landet das Plugin in `plugins/<Sekunden>/` und die Ergebnisse werden zwischengespeichert. Für aktuelle Teilnehmerzahlen ist der synchrone Betrieb (Standard) besser.
+
+### 2b. Agent-Plugin manuell installieren (Raw Edition)
 
 Das Plugin muss als **root** laufen, weil `bbb-conf --secret` und `/etc/turnserver.conf` Root-Rechte brauchen. Der Checkmk-Agent läuft standardmäßig als root.
 
@@ -66,7 +79,7 @@ Service-Erkennung auf dem Host ausführen und die neuen Services übernehmen.
 
 ## Konfiguration
 
-Ohne Konfiguration funktioniert alles automatisch. Optionale Einstellungen stehen in `/etc/check_mk/bbb_stats.cfg` (Beispiel: `agents/cfg_examples/bbb_stats.cfg`). Wichtige Einstellungen:
+Ohne Konfiguration funktioniert alles automatisch. In den kommerziellen Editionen stellst du alles über die Bakery-Regel aus Schritt 2a ein. Manuell stehen die optionalen Einstellungen in `/etc/check_mk/bbb_stats.cfg` (Beispiel: `agents/cfg_examples/bbb_stats.cfg`). Wichtige Einstellungen:
 
 | Variable | Zweck |
 |---|---|
@@ -93,7 +106,9 @@ Schwellwerte setzt du unter *Setup > Services > Service monitoring rules*:
 agents/plugins/bbb_stats                       Agent-Plugin (Python 3, nur Standardbibliothek)
 agents/cfg_examples/bbb_stats.cfg              Beispielkonfiguration
 cmk_addons_plugins/bbb/agent_based/bbb.py      Check-Plugins
-cmk_addons_plugins/bbb/rulesets/bbb.py         Regelsätze
+cmk_addons_plugins/bbb/rulesets/bbb.py         Regelsätze (Schwellwerte)
+cmk_addons_plugins/bbb/rulesets/ruleset_bbb_stats_bakery.py   Agent-Regel für die Bakery
+lib/check_mk/base/cee/plugins/bakery/bbb_stats.py           Bakery-Plugin (kommerzielle Editionen)
 cmk_addons_plugins/bbb/graphing/bbb.py         Metriken, Graphen, Perf-O-Meter
-bigbluebutton-1.0.0.mkp                        fertiges Erweiterungspaket (Checkmk >= 2.3)
+bigbluebutton-1.1.0.mkp                        fertiges Erweiterungspaket (Checkmk >= 2.3)
 ```
